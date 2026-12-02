@@ -124,6 +124,59 @@ the same method with `await`. `compilations.list()` retains its full-data contra
 
 Other agent methods: `client.tools.available()` / `provide_config()` / `call()`, `client.runs.get()` / `list()` / `cancel()`, `client.agents.update()` / `suggest_schema()`, `client.compilations.update()` (edit a frozen instruction in place). To keep history, save an edit as a new version with `client.compilations.save_instruction(execution_id=..., instruction_md=...)`, test it with `run_instruction(compilation_id)`, then `set_live(compilation_id)`; `run_live(agent_id, idempotency_key=...)` and the agent's schedule run the live version, `get_live(agent_id)` reads it, and `set_live` on an older version rolls back. A version keeps the model, effort, web search, tools and skills it was saved with (`Compilation.pins`; `model` and `effort` on each `list_versions` row), so its runs never pick up later edits of the agent; `pins` is `None` only for an older version, which runs on the agent's current settings. When `client.agents.update()` changes one of these settings on an agent with a live version, the live version stays as it is and the answer's `new_version` names a new version with the new settings that is not live: test it with `run_instruction(new_version.id, ...)`, then `set_live(new_version.id)`. A synchronous `AgentClient` with the same method names (no `await`) is also available. Full reference: [docs.flymy.ai/agents](https://docs.flymy.ai/agents).
 
+### Run a frozen agent with your own files
+
+`client.files.upload(...)` stores a local file (a path, `bytes` or a file opened with
+`"rb"`, up to 96 MiB) and returns an `UploadedFile` whose `url` is a plain https link
+that every agent input taking a link accepts. Put the links in the frozen agent's
+`variables` (its `input_schema` names them), print the run's `id` and `app_url` (the
+agent's project page in the web app, where you can watch the run), follow its steps and
+read the result. A video agent can run for 15-25 minutes; `stream_events` and `wait`
+wait up to an hour by default.
+
+```python
+from flymyai import AgentClient
+
+FROZEN_ID = 1234  # the frozen version's id, as the agent's API example shows it
+
+with AgentClient() as client:  # the key from FLYMYAI_API_KEY
+    # 1. Your files become links an agent input takes
+    video = client.files.upload("clip.mp4")
+    logo = client.files.upload("logo.png")
+
+    # 2. Start the run; a retry with the same key returns this run, not a second one
+    run = client.compilations.run_instruction(
+        FROZEN_ID,
+        idempotency_key="promo-clip-2026-12-02",
+        variables={"video_url": video.url, "logo_url": logo.url},
+    )
+    print("Run", run.id, "-", run.app_url)
+
+    # 3. Its steps as they happen; this ends with the run (or after an hour)
+    for event in client.runs.stream_events(run.id):
+        print(f"{event.created_at:%H:%M:%S} {event.label or event.message}")
+
+    # 4. The result: status completed, failed or cancelled, and the agent's output
+    result = client.runs.wait(run.id)
+    print(result.status.value, result.error)
+    print(result.output)  # a dict shaped by the agent's output_schema
+```
+
+- `upload` names each upload with an `external_id` (a new uuid4 unless you pass one):
+  the same `external_id` and file return the file already stored, so pass your own to
+  make a retry of the whole call safe. A file over 96 MiB raises `FileTooLargeError`
+  before anything is sent; the server's answer 413 raises it too. `name` and
+  `content_type` default from the file; `bytes` need `name="clip.mp4"`.
+- Start and wait in one call: `client.compilations.run_instruction_and_wait(FROZEN_ID,
+  variables=..., on_start=lambda run: print(run.id, run.app_url))`. `on_start` gets the
+  run as soon as it starts. Without an `idempotency_key` the helper makes one for its
+  single request, so every call starts a new run; pass your own when a retry must not.
+  `timeout` (default 3600 seconds) bounds only the wait: after a `TimeoutError` the run
+  goes on, and `client.runs.wait(run_id)` waits for it again.
+- `AsyncAgentClient` has the same methods: `await client.files.upload(...)`,
+  `async for event in client.runs.stream_events(run.id)`, and its `on_start` may also
+  be an `async` function.
+
 ### What a run used and costs
 
 `client.runs.prices(run_id)` lists every tool call and model answer of a run with its
@@ -627,15 +680,18 @@ fail locally before HTTP because that legacy endpoint has no caller-owned
 replay contract.
 
 Every `agents.run()`, `runs.create()`, `tools.call()`,
-`compilations.run_instruction()`, and `deployments.run()` call, including their
-wait helpers and async variants,
+`compilations.run_instruction()`, `compilations.run_live()`, and `deployments.run()`
+call, including the async variants,
 requires a caller-owned `idempotency_key`. It must be non-blank and no longer
 than 255 characters and contain no control or non-printable characters. The
 SDK forwards the exact value as `Idempotency-Key` and never generates one
 for the caller. Reuse a key only for an identical retry; choose a new key for a new
 logical execution. This is an intentional compatibility break for keyless
 effect calls because a lost response must not create a second execution that
-repeats external writes.
+repeats external writes. The wait helpers `compilations.run_instruction_and_wait()`
+and `deployments.run_and_wait()` take a key the same way; without one (since
+1.2.0rc31) they generate a new key for their single request, so every call starts a
+new run. Pass your own key when a retry must not start a second run.
 
 ## Native models: MiniMax-H3
 

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import re
 import time
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     List,
     Mapping,
@@ -16,7 +18,7 @@ from typing import (
     Union,
 )
 from urllib.parse import parse_qsl, urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from flymyai.agents._saved_versions import (
     SavedVersionPage,
@@ -106,6 +108,26 @@ def _idempotency_headers(idempotency_key: str) -> Dict[str, str]:
             "idempotency_key must contain only printable ASCII characters."
         )
     return {"Idempotency-Key": idempotency_key}
+
+
+# A run of a media agent takes 15-25 minutes; the wait helpers wait up to an hour.
+_RUN_WAIT_SECONDS = 3600
+
+
+def _submission_key(idempotency_key: Optional[str]) -> str:
+    """The caller's key, else a new one for this call only: a wait helper called
+    without a key submits once per call, and every call starts a new run."""
+    return uuid4().hex if idempotency_key is None else idempotency_key
+
+
+async def _started(
+    on_start: Optional[Callable[[RunDetail], Any]], run: RunDetail
+) -> None:
+    """Tell an async wait helper's caller the run started; await what it returns."""
+    if on_start is not None:
+        result = on_start(run)
+        if inspect.isawaitable(result):
+            await result
 
 
 def _resource_set_member_payloads(
@@ -1037,7 +1059,7 @@ class Runs:
         self,
         run_id: ResourceID,
         *,
-        timeout: float = 300,
+        timeout: float = _RUN_WAIT_SECONDS,
         poll_interval: float = 2.0,
     ) -> RunDetail:
         """Poll until the run reaches a terminal status.
@@ -1047,7 +1069,8 @@ class Runs:
         run_id:
             Execution ID.
         timeout:
-            Max seconds to wait before raising ``TimeoutError``.
+            Max seconds to wait before raising ``TimeoutError`` (default one hour).
+            The run goes on after it: call ``wait`` again with the same ID.
         poll_interval:
             Seconds between polls.
         """
@@ -1067,13 +1090,15 @@ class Runs:
         self,
         run_id: ResourceID,
         *,
-        timeout: float = 300,
+        timeout: float = _RUN_WAIT_SECONDS,
         poll_interval: float = 1.0,
     ):
         """Yield new :class:`ExecutionLog` entries as they appear.
 
         Polls the execution detail endpoint and yields logs that haven't been
-        seen yet.  Stops when the run reaches a terminal status.
+        seen yet.  Stops when the run reaches a terminal status, or after
+        ``timeout`` seconds (default one hour) without raising: read the run with
+        :meth:`get` or :meth:`wait` afterwards.
         """
         seen_ids: set = set()
         deadline = time.monotonic() + timeout
@@ -1922,7 +1947,7 @@ class Compilations:
         self,
         compilation_id: int,
         *,
-        idempotency_key: str,
+        idempotency_key: Optional[str] = None,
         variables: Optional[Dict[str, Any]] = None,
         subagent_limits: Optional[Dict[str, Any]] = None,
         external_user_id: Optional[str] = None,
@@ -1930,13 +1955,21 @@ class Compilations:
         connections: Optional[RuntimeConnections] = None,
         resource_set_id: Optional[str] = None,
         resource_set_revision: Optional[int] = None,
-        timeout: float = 300,
+        timeout: float = _RUN_WAIT_SECONDS,
         poll_interval: float = 2.0,
+        on_start: Optional[Callable[[RunDetail], None]] = None,
     ) -> RunDetail:
         """Run an instruction and block until the resulting run finishes.
 
         Embedded context has the same contract as :meth:`run_instruction`.
-        Reuse an idempotency key only for retries of the same logical request.
+        Reuse an idempotency key only for retries of the same logical request:
+        with your own key a retry of the whole call returns the run it already
+        started. Without one, the call generates a key for its single submission,
+        so every call starts a new run.
+        ``on_start`` is called once with the started run (its ``id`` and
+        ``app_url``) before the wait. ``timeout`` (default one hour) bounds only
+        the wait: after ``TimeoutError`` the run goes on, and
+        ``client.runs.wait(run_id)`` waits again.
         """
         run = self.run_instruction(
             compilation_id,
@@ -1947,8 +1980,10 @@ class Compilations:
             connections=connections,
             resource_set_id=resource_set_id,
             resource_set_revision=resource_set_revision,
-            idempotency_key=idempotency_key,
+            idempotency_key=_submission_key(idempotency_key),
         )
+        if on_start is not None:
+            on_start(run)
         return self._c.runs.wait(run.id, timeout=timeout, poll_interval=poll_interval)
 
     def wait(
@@ -2217,15 +2252,21 @@ class Deployments:
         deployment_id: str,
         *,
         external_user_id: str,
-        idempotency_key: str,
+        idempotency_key: Optional[str] = None,
         variables: Optional[Dict[str, Any]] = None,
         connections: Optional[RuntimeConnections] = None,
         resource_set_id: Optional[str] = None,
         resource_set_revision: Optional[int] = None,
-        timeout: float = 300,
+        timeout: float = _RUN_WAIT_SECONDS,
         poll_interval: float = 2.0,
+        on_start: Optional[Callable[[RunDetail], None]] = None,
     ) -> RunDetail:
-        """Run a deployment and block until its execution finishes."""
+        """Run a deployment and block until its execution finishes.
+
+        ``idempotency_key``, ``on_start`` and ``timeout`` work as in
+        :meth:`Compilations.run_instruction_and_wait`: without a key every call
+        starts a new run.
+        """
         run = self.run(
             deployment_id,
             external_user_id=external_user_id,
@@ -2233,8 +2274,10 @@ class Deployments:
             connections=connections,
             resource_set_id=resource_set_id,
             resource_set_revision=resource_set_revision,
-            idempotency_key=idempotency_key,
+            idempotency_key=_submission_key(idempotency_key),
         )
+        if on_start is not None:
+            on_start(run)
         return self._c.runs.wait(
             run.id,
             timeout=timeout,
@@ -2572,9 +2615,10 @@ class AsyncRuns:
         self,
         run_id: ResourceID,
         *,
-        timeout: float = 300,
+        timeout: float = _RUN_WAIT_SECONDS,
         poll_interval: float = 2.0,
     ) -> RunDetail:
+        """Async variant of :meth:`Runs.wait` (default timeout one hour)."""
         deadline = time.monotonic() + timeout
         while True:
             result = await self.get(run_id)
@@ -2591,9 +2635,11 @@ class AsyncRuns:
         self,
         run_id: ResourceID,
         *,
-        timeout: float = 300,
+        timeout: float = _RUN_WAIT_SECONDS,
         poll_interval: float = 1.0,
     ):
+        """Async variant of :meth:`Runs.stream_events`: it stops when the run ends,
+        or after ``timeout`` seconds (default one hour) without raising."""
         seen_ids: set = set()
         deadline = time.monotonic() + timeout
         while True:
@@ -3329,7 +3375,7 @@ class AsyncCompilations:
         self,
         compilation_id: int,
         *,
-        idempotency_key: str,
+        idempotency_key: Optional[str] = None,
         variables: Optional[Dict[str, Any]] = None,
         subagent_limits: Optional[Dict[str, Any]] = None,
         external_user_id: Optional[str] = None,
@@ -3337,12 +3383,16 @@ class AsyncCompilations:
         connections: Optional[RuntimeConnections] = None,
         resource_set_id: Optional[str] = None,
         resource_set_revision: Optional[int] = None,
-        timeout: float = 300,
+        timeout: float = _RUN_WAIT_SECONDS,
         poll_interval: float = 2.0,
+        on_start: Optional[Callable[[RunDetail], Any]] = None,
     ) -> RunDetail:
         """Run an instruction and await the resulting run.
 
-        Embedded context has the same contract as :meth:`run_instruction`.
+        Embedded context has the same contract as :meth:`run_instruction`; the key,
+        ``on_start`` and ``timeout`` work as in
+        :meth:`Compilations.run_instruction_and_wait`. ``on_start`` may be a plain
+        function or a coroutine function: what it returns is awaited when it can be.
         """
         run = await self.run_instruction(
             compilation_id,
@@ -3353,8 +3403,9 @@ class AsyncCompilations:
             connections=connections,
             resource_set_id=resource_set_id,
             resource_set_revision=resource_set_revision,
-            idempotency_key=idempotency_key,
+            idempotency_key=_submission_key(idempotency_key),
         )
+        await _started(on_start, run)
         return await self._c.runs.wait(
             run.id, timeout=timeout, poll_interval=poll_interval
         )
@@ -3622,15 +3673,18 @@ class AsyncDeployments:
         deployment_id: str,
         *,
         external_user_id: str,
-        idempotency_key: str,
+        idempotency_key: Optional[str] = None,
         variables: Optional[Dict[str, Any]] = None,
         connections: Optional[RuntimeConnections] = None,
         resource_set_id: Optional[str] = None,
         resource_set_revision: Optional[int] = None,
-        timeout: float = 300,
+        timeout: float = _RUN_WAIT_SECONDS,
         poll_interval: float = 2.0,
+        on_start: Optional[Callable[[RunDetail], Any]] = None,
     ) -> RunDetail:
-        """Run a deployment and await its execution."""
+        """Run a deployment and await its execution; see
+        :meth:`AsyncCompilations.run_instruction_and_wait` for the key,
+        ``on_start`` and ``timeout``."""
         run = await self.run(
             deployment_id,
             external_user_id=external_user_id,
@@ -3638,8 +3692,9 @@ class AsyncDeployments:
             connections=connections,
             resource_set_id=resource_set_id,
             resource_set_revision=resource_set_revision,
-            idempotency_key=idempotency_key,
+            idempotency_key=_submission_key(idempotency_key),
         )
+        await _started(on_start, run)
         return await self._c.runs.wait(
             run.id,
             timeout=timeout,

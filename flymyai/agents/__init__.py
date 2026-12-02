@@ -385,3 +385,14 @@ __all__ += [
     "Webhooks",
     "verify_webhook",
 ]
+
+from flymyai.agents._client import FileTooLargeError
+from flymyai.agents._files import UPLOAD_MAX_BYTES, AsyncFiles, Files, UploadedFile
+
+__all__ += [
+    "AsyncFiles",
+    "FileTooLargeError",
+    "Files",
+    "UPLOAD_MAX_BYTES",
+    "UploadedFile",
+]
