@@ -191,6 +191,9 @@ class ExecutionLog(BaseModel):
     updated_at: datetime
     type: ExecutionLogType
     message: str
+    # The step in a few plain words ("Tavily search", "Thinking"), as the web app
+    # shows it; older servers do not send it.
+    label: str = ""
     data: Any = Field(default_factory=dict)
 
 
@@ -231,6 +234,11 @@ class RunDetail(Run):
 
     logs: List[ExecutionLog] = Field(default_factory=list)
     user_agent_task_uuid: Optional[str] = None
+    # Only in the answer that started an owner run (run_instruction, run_live,
+    # agents.run): the page of the agent's project in the web app, where its owner
+    # watches the run. None on later reads (runs.get, runs.wait) and on deployment
+    # runs.
+    app_url: Optional[str] = None
 
 
 class RunToolCallPrice(BaseModel):

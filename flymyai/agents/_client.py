@@ -15,6 +15,7 @@ from flymyai.agents._apps import Apps, AsyncApps
 from flymyai.agents._artifacts import Artifacts, AsyncArtifacts
 from flymyai.agents._billing import AsyncBilling, Billing
 from flymyai.agents._feedback import AsyncFeedback, Feedback
+from flymyai.agents._files import AsyncFiles, Files
 from flymyai.agents._webhooks import AsyncWebhooks, Webhooks
 from flymyai.agents._triggers import TriggersV1, AsyncTriggersV1
 from flymyai.agents._projects import AsyncProjects, Projects
@@ -192,6 +193,26 @@ class InvalidWebhookError(FlyMyAIAgentError):
 class WebhookLimitError(FlyMyAIAgentError):
     """An account has at most 10 webhooks (HTTP 409 ``webhook_limit``): delete one with
     ``client.webhooks.delete`` first."""
+
+
+class FileTooLargeError(FlyMyAIAgentError):
+    """A file larger than ``client.files.upload`` takes: at most :attr:`limit_bytes`
+    (96 MiB) a file. Raised before anything is sent when the file is larger
+    (``status_code`` 0, :attr:`size_bytes` its size, ``None`` for a stream read only up
+    to the limit), and for the server's answer 413 (``status_code`` 413)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        limit_bytes: int,
+        status_code: int = 0,
+        response_body: Any = None,
+        size_bytes: Optional[int] = None,
+    ) -> None:
+        super().__init__(message, status_code=status_code, response_body=response_body)
+        self.limit_bytes = limit_bytes
+        self.size_bytes = size_bytes
 
 
 def _usd(value: Any) -> Optional[Decimal]:
@@ -690,6 +711,7 @@ class SyncAgentClient:
         self.billing = Billing(self)
         self.feedback = Feedback(self)
         self.webhooks = Webhooks(self)
+        self.files = Files(self)
 
     def _model_proxy_request(
         self, method, path, *, timeout, query=None, body=None, key=None, form=None
@@ -803,6 +825,7 @@ class AsyncAgentClient:
         self.billing = AsyncBilling(self)
         self.feedback = AsyncFeedback(self)
         self.webhooks = AsyncWebhooks(self)
+        self.files = AsyncFiles(self)
 
     async def _model_proxy_request(
         self, method, path, *, timeout, query=None, body=None, key=None, form=None
