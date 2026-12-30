@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qsl, urlsplit
 
 from flymyai.agents._types import (
     Agent,
     AgentDetail,
+    AppendMessageResponse,
     AvailableTool,
     Compilation,
     CompilationStatus,
@@ -22,6 +24,34 @@ if TYPE_CHECKING:
 
 
 _TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
+# Arguments of ``agents.create`` that the server knows under another name. It
+# ignores a field it does not know, so ``agents.update`` has to translate them.
+_AGENT_FIELDS = {
+    "goal": "user_prompt",
+    "tools": "available_tools",
+    "mcp_servers": "available_custom_mcp_servers",
+}
+
+
+def _agent_update_body(fields: Dict[str, Any]) -> Dict[str, Any]:
+    return {_AGENT_FIELDS.get(name, name): value for name, value in fields.items()}
+
+
+def _idempotency_kwargs(idempotency_key: Optional[str]) -> Dict[str, Any]:
+    """Request arguments for a caller's idempotency key, nothing without one."""
+    if idempotency_key is None:
+        return {}
+    return {"headers": {"Idempotency-Key": idempotency_key}}
+
+
+def _rows_and_next_page(data: Any) -> Tuple[List[Any], Optional[Dict[str, str]]]:
+    """The rows of a list answer and the query of its next page, if there is one."""
+    if isinstance(data, list):
+        return data, None
+    next_url = data.get("next")
+    query = dict(parse_qsl(urlsplit(next_url).query)) if next_url else None
+    return data["results"], query
 
 
 class Agents:
@@ -105,12 +135,13 @@ class Agents:
     def update(self, agent_id: str, **kwargs: Any) -> Agent:
         """Partial update (PATCH).
 
-        Use ``goal=`` to update ``user_prompt``.
+        Takes the names of :meth:`create`: ``goal=`` for the prompt, ``tools=`` and
+        ``mcp_servers=`` for the attached ids. The lists replace the current ones.
         """
-        if "goal" in kwargs:
-            kwargs["user_prompt"] = kwargs.pop("goal")
         data = self._c._request(
-            "PATCH", f"/api/v1/agents/tasks/{agent_id}/", json=kwargs
+            "PATCH",
+            f"/api/v1/agents/tasks/{agent_id}/",
+            json=_agent_update_body(kwargs),
         )
         return Agent(**data)
 
@@ -125,6 +156,7 @@ class Agents:
         agent_id: str,
         *,
         variables: Optional[Dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
     ) -> RunDetail:
         """Create an execution and start the agent loop.
 
@@ -135,6 +167,9 @@ class Agents:
         variables:
             Runtime values to substitute into the ``goal`` Jinja2 template.
             Must match the agent's ``input_schema`` when one is set.
+        idempotency_key:
+            One new key for each run you mean to start. If a request got no
+            answer, repeat it with the same key: it does not start a second run.
 
         Returns
         -------
@@ -143,7 +178,10 @@ class Agents:
         """
         body: Dict[str, Any] = {"variables": variables or {}}
         data = self._c._request(
-            "POST", f"/api/v1/agents/tasks/{agent_id}/run-loop/", json=body
+            "POST",
+            f"/api/v1/agents/tasks/{agent_id}/run-loop/",
+            json=body,
+            **_idempotency_kwargs(idempotency_key),
         )
         return RunDetail(**data)
 
@@ -245,17 +283,28 @@ class Runs:
         *,
         agent_id: str,
         variables: Optional[Dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
     ) -> RunDetail:
         """Create a new run for the given agent.
 
         Convenience alias for ``client.agents.run(agent_id, variables=...)``.
         """
-        return self._c.agents.run(agent_id, variables=variables)
+        return self._c.agents.run(
+            agent_id, variables=variables, idempotency_key=idempotency_key
+        )
 
-    def list(self) -> List[Run]:
-        """List all executions for the current user (newest first)."""
-        data = self._c._request("GET", "/api/v1/agents/executions/")
-        return [Run(**item) for item in data]
+    def list(self, *, limit: Optional[int] = None) -> List[Run]:
+        """List the executions of the current user, newest first.
+
+        Reads page after page until the end, or until it has ``limit`` runs.
+        """
+        runs: List[Run] = []
+        params: Optional[Dict[str, str]] = {}
+        while params is not None and (limit is None or len(runs) < limit):
+            data = self._c._request("GET", "/api/v1/agents/executions/", params=params)
+            rows, params = _rows_and_next_page(data)
+            runs.extend(Run(**row) for row in rows)
+        return runs[:limit]
 
     def get(self, run_id: ResourceID) -> RunDetail:
         """Get a single execution with logs."""
@@ -266,14 +315,25 @@ class Runs:
         """Cancel a running execution."""
         self._c._request("POST", f"/api/v1/agents/executions/{run_id}/cancel/")
 
-    def append_message(self, run_id: ResourceID, *, text: str) -> RunDetail:
-        """Append a user message to the conversation and restart the agent loop."""
+    def append_message(
+        self,
+        run_id: ResourceID,
+        *,
+        text: str,
+        idempotency_key: Optional[str] = None,
+    ) -> AppendMessageResponse:
+        """Append a user message to the conversation and restart the agent loop.
+
+        With ``idempotency_key`` a retry after a lost answer does not append the
+        message a second time. Read the answer of the agent with :meth:`wait`.
+        """
         data = self._c._request(
             "POST",
             f"/api/v1/agents/executions/{run_id}/append-message/",
             json={"text": text},
+            **_idempotency_kwargs(idempotency_key),
         )
-        return RunDetail(**data)
+        return AppendMessageResponse(**data)
 
     def suggest_schema(
         self,
@@ -421,12 +481,19 @@ class Tools:
         *,
         action: str,
         arguments: Optional[Dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
     ) -> Any:
-        """Invoke a custom-class tool action directly."""
+        """Invoke a custom-class tool action directly.
+
+        The server refuses an action that changes something without an
+        ``idempotency_key``: one new key for each call you mean to make. If a
+        request got no answer, repeat it with the same key.
+        """
         data = self._c._request(
             "POST",
             f"/api/v1/agents/tools/{tool_id}/call/",
             json={"action": action, "arguments": arguments or {}},
+            **_idempotency_kwargs(idempotency_key),
         )
         return data
 
@@ -518,6 +585,7 @@ class Compilations:
         compilation_id: int,
         *,
         variables: Optional[Dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
     ) -> RunDetail:
         """Run a frozen agent from its Markdown instruction.
 
@@ -532,6 +600,7 @@ class Compilations:
             "POST",
             f"/api/v1/agents/compilations/{compilation_id}/run-instruction/",
             json=body or None,
+            **_idempotency_kwargs(idempotency_key),
         )
         return RunDetail(**data)
 
@@ -540,11 +609,14 @@ class Compilations:
         compilation_id: int,
         *,
         variables: Optional[Dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
         timeout: float = 300,
         poll_interval: float = 2.0,
     ) -> RunDetail:
         """Run an instruction and block until the resulting run finishes."""
-        run = self.run_instruction(compilation_id, variables=variables)
+        run = self.run_instruction(
+            compilation_id, variables=variables, idempotency_key=idempotency_key
+        )
         return self._c.runs.wait(run.id, timeout=timeout, poll_interval=poll_interval)
 
     def wait(
@@ -617,10 +689,10 @@ class AsyncAgents:
         return AgentDetail(**data)
 
     async def update(self, agent_id: str, **kwargs: Any) -> Agent:
-        if "goal" in kwargs:
-            kwargs["user_prompt"] = kwargs.pop("goal")
         data = await self._c._request(
-            "PATCH", f"/api/v1/agents/tasks/{agent_id}/", json=kwargs
+            "PATCH",
+            f"/api/v1/agents/tasks/{agent_id}/",
+            json=_agent_update_body(kwargs),
         )
         return Agent(**data)
 
@@ -632,10 +704,15 @@ class AsyncAgents:
         agent_id: str,
         *,
         variables: Optional[Dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
     ) -> RunDetail:
+        """Async variant of :meth:`Agents.run`."""
         body: Dict[str, Any] = {"variables": variables or {}}
         data = await self._c._request(
-            "POST", f"/api/v1/agents/tasks/{agent_id}/run-loop/", json=body
+            "POST",
+            f"/api/v1/agents/tasks/{agent_id}/run-loop/",
+            json=body,
+            **_idempotency_kwargs(idempotency_key),
         )
         return RunDetail(**data)
 
@@ -702,13 +779,24 @@ class AsyncRuns:
         *,
         agent_id: str,
         variables: Optional[Dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
     ) -> RunDetail:
         """Create a new run for the given agent (async)."""
-        return await self._c.agents.run(agent_id, variables=variables)
+        return await self._c.agents.run(
+            agent_id, variables=variables, idempotency_key=idempotency_key
+        )
 
-    async def list(self) -> List[Run]:
-        data = await self._c._request("GET", "/api/v1/agents/executions/")
-        return [Run(**item) for item in data]
+    async def list(self, *, limit: Optional[int] = None) -> List[Run]:
+        """Async variant of :meth:`Runs.list`."""
+        runs: List[Run] = []
+        params: Optional[Dict[str, str]] = {}
+        while params is not None and (limit is None or len(runs) < limit):
+            data = await self._c._request(
+                "GET", "/api/v1/agents/executions/", params=params
+            )
+            rows, params = _rows_and_next_page(data)
+            runs.extend(Run(**row) for row in rows)
+        return runs[:limit]
 
     async def get(self, run_id: ResourceID) -> RunDetail:
         data = await self._c._request("GET", f"/api/v1/agents/executions/{run_id}/")
@@ -717,13 +805,21 @@ class AsyncRuns:
     async def cancel(self, run_id: ResourceID) -> None:
         await self._c._request("POST", f"/api/v1/agents/executions/{run_id}/cancel/")
 
-    async def append_message(self, run_id: ResourceID, *, text: str) -> RunDetail:
+    async def append_message(
+        self,
+        run_id: ResourceID,
+        *,
+        text: str,
+        idempotency_key: Optional[str] = None,
+    ) -> AppendMessageResponse:
+        """Async variant of :meth:`Runs.append_message`."""
         data = await self._c._request(
             "POST",
             f"/api/v1/agents/executions/{run_id}/append-message/",
             json={"text": text},
+            **_idempotency_kwargs(idempotency_key),
         )
-        return RunDetail(**data)
+        return AppendMessageResponse(**data)
 
     async def suggest_schema(
         self,
@@ -836,11 +932,14 @@ class AsyncTools:
         *,
         action: str,
         arguments: Optional[Dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
     ) -> Any:
+        """Async variant of :meth:`Tools.call`."""
         data = await self._c._request(
             "POST",
             f"/api/v1/agents/tools/{tool_id}/call/",
             json={"action": action, "arguments": arguments or {}},
+            **_idempotency_kwargs(idempotency_key),
         )
         return data
 
@@ -908,6 +1007,7 @@ class AsyncCompilations:
         compilation_id: int,
         *,
         variables: Optional[Dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
     ) -> RunDetail:
         """Run a frozen agent from its Markdown instruction.
 
@@ -920,6 +1020,7 @@ class AsyncCompilations:
             "POST",
             f"/api/v1/agents/compilations/{compilation_id}/run-instruction/",
             json=body or None,
+            **_idempotency_kwargs(idempotency_key),
         )
         return RunDetail(**data)
 
@@ -928,11 +1029,14 @@ class AsyncCompilations:
         compilation_id: int,
         *,
         variables: Optional[Dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
         timeout: float = 300,
         poll_interval: float = 2.0,
     ) -> RunDetail:
         """Run an instruction and await the resulting run."""
-        run = await self.run_instruction(compilation_id, variables=variables)
+        run = await self.run_instruction(
+            compilation_id, variables=variables, idempotency_key=idempotency_key
+        )
         return await self._c.runs.wait(
             run.id, timeout=timeout, poll_interval=poll_interval
         )

@@ -12,6 +12,7 @@ import pytest
 from flymyai.agents import (
     AgentClient,
     AgentStatus,
+    AppendMessageResponse,
     AsyncAgentClient,
     CompilationStatus,
     ExecutionLogType,
@@ -71,6 +72,34 @@ def _run_payload(**overrides) -> dict:
     }
     base.update(overrides)
     return base
+
+
+def _appended_payload(**overrides) -> dict:
+    """The short answer of the server to an appended message."""
+    base = {
+        "id": RUN_ID,
+        "status": "running",
+        "effort": "",
+        "model": "claude-sonnet-5-5",
+        "run_seq": 3,
+        "error": None,
+        "agent_result": {},
+        "chat_files": [],
+        "wakes_run": True,
+    }
+    base.update(overrides)
+    return base
+
+
+def _run_pages() -> list:
+    """Two pages of runs, the way the server sends the list."""
+    url = "http://backend.flymy.ai/api/v1/agents/executions/?cursor=cD0yMDI2"
+    row = _run_payload()
+    del row["logs"], row["messages"]
+    return [
+        _make_response({"next": url, "previous": None, "results": [row, row]}),
+        _make_response({"next": None, "previous": None, "results": [row]}),
+    ]
 
 
 def _log_payload(**overrides) -> dict:
@@ -289,6 +318,11 @@ class TestSyncAgents:
         assert len(agents) == 2
         assert all(isinstance(a, Agent) for a in agents)
 
+    def test_list_reads_rows_without_the_prompt(self):
+        row = _agent_payload()
+        del row["user_prompt"]
+        assert [a.goal for a in self._client([row]).agents.list()] == [""]
+
     def test_get_returns_agent_detail(self):
         client = self._client(_agent_payload())
         detail = client.agents.get("aaaaaaaa-0000-0000-0000-000000000001")
@@ -302,6 +336,18 @@ class TestSyncAgents:
         _, call_kwargs = mock_http.request.call_args
         assert call_kwargs["json"]["user_prompt"] == "new goal"
         assert "goal" not in call_kwargs["json"]
+
+    def test_update_takes_the_names_of_create(self):
+        mock_http = MagicMock()
+        mock_http.request.return_value = _make_response(_agent_payload())
+        client = _sync_client(mock_http)
+        client.agents.update("some-id", tools=[1, 2], mcp_servers=[3], name="New")
+        _, call_kwargs = mock_http.request.call_args
+        assert call_kwargs["json"] == {
+            "available_tools": [1, 2],
+            "available_custom_mcp_servers": [3],
+            "name": "New",
+        }
 
     def test_delete_calls_correct_path(self):
         mock_http = MagicMock()
@@ -346,6 +392,34 @@ class TestSyncRuns:
         assert len(runs) == 2
         assert all(isinstance(r, Run) for r in runs)
 
+    def test_list_reads_every_page(self):
+        mock_http = MagicMock()
+        mock_http.request.side_effect = _run_pages()
+        runs = _sync_client(mock_http).runs.list()
+        assert [r.id for r in runs] == [RUN_ID] * 3
+        sent = [call.kwargs["params"] for call in mock_http.request.call_args_list]
+        assert sent == [{}, {"cursor": "cD0yMDI2"}]
+
+    def test_list_stops_at_the_limit(self):
+        mock_http = MagicMock()
+        mock_http.request.side_effect = _run_pages()
+        assert len(_sync_client(mock_http).runs.list(limit=1)) == 1
+        assert mock_http.request.call_count == 1
+
+    @pytest.mark.parametrize("status", ["cancelling", "a_status_of_tomorrow"])
+    def test_a_run_reads_with_any_status(self, status):
+        run = self._client_with_run(status=status).runs.get(RUN_ID)
+        assert run.status == status
+        assert not run.is_terminal
+
+    def test_reply_of_a_run_without_a_structured_result(self):
+        client = self._client_with_run(
+            status="completed", agent_result={}, reply="Tea is warm."
+        )
+        run = client.runs.get(RUN_ID)
+        assert run.output == {}
+        assert run.reply == "Tea is warm."
+
     def test_cancel_calls_correct_endpoint(self):
         mock_http = MagicMock()
         mock_http.request.return_value = httpx.Response(
@@ -359,12 +433,20 @@ class TestSyncRuns:
 
     def test_append_message(self):
         mock_http = MagicMock()
-        mock_http.request.return_value = _make_response(_run_payload())
+        mock_http.request.return_value = _make_response(_appended_payload())
         client = _sync_client(mock_http)
         result = client.runs.append_message(RUN_ID, text="continue please")
-        assert isinstance(result, RunDetail)
+        assert isinstance(result, AppendMessageResponse)
+        assert (result.id, result.status, result.run_seq) == (RUN_ID, "running", 3)
         _, call_kwargs = mock_http.request.call_args
         assert call_kwargs["json"]["text"] == "continue please"
+        assert "headers" not in call_kwargs
+
+    def test_append_message_reads_the_answer_of_an_older_server(self):
+        mock_http = MagicMock()
+        mock_http.request.return_value = _make_response(_run_payload())
+        result = _sync_client(mock_http).runs.append_message(RUN_ID, text="go on")
+        assert result.id == RUN_ID
 
     def test_wait_returns_on_completed(self):
         mock_http = MagicMock()
@@ -495,6 +577,47 @@ class TestSyncTools:
         assert result == {"result": "found it"}
 
 
+class TestIdempotencyKeys:
+    """Optional: sent as the header when given, no header without one."""
+
+    CALLS = {
+        "agents.run": lambda c, **k: c.agents.run("some-id", **k),
+        "runs.create": lambda c, **k: c.runs.create(agent_id="some-id", **k),
+        "runs.append_message": lambda c, **k: c.runs.append_message(
+            RUN_ID, text="go on", **k
+        ),
+        "tools.call": lambda c, **k: c.tools.call(7, action="send", **k),
+        "compilations.run_instruction": lambda c, **k: c.compilations.run_instruction(
+            7, **k
+        ),
+    }
+
+    @pytest.mark.parametrize("name", sorted(CALLS))
+    def test_sync(self, name):
+        mock_http = MagicMock()
+        mock_http.request.return_value = _make_response(_run_payload())
+        client = _sync_client(mock_http)
+        self.CALLS[name](client)
+        assert "headers" not in mock_http.request.call_args.kwargs
+        self.CALLS[name](client, idempotency_key="k-1")
+        assert mock_http.request.call_args.kwargs["headers"] == {
+            "Idempotency-Key": "k-1"
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", sorted(CALLS))
+    async def test_async(self, name):
+        mock_http = AsyncMock()
+        mock_http.request.return_value = _make_response(_run_payload())
+        client = _async_client(mock_http)
+        await self.CALLS[name](client)
+        assert "headers" not in mock_http.request.call_args.kwargs
+        await self.CALLS[name](client, idempotency_key="k-1")
+        assert mock_http.request.call_args.kwargs["headers"] == {
+            "Idempotency-Key": "k-1"
+        }
+
+
 class TestSyncCompilations:
     def test_list_compilations(self):
         mock_http = MagicMock()
@@ -621,10 +744,19 @@ class TestAsyncRuns:
 
     async def test_append_message(self):
         mock_http = AsyncMock()
-        mock_http.request.return_value = _make_response(_run_payload())
+        mock_http.request.return_value = _make_response(_appended_payload())
         client = _async_client(mock_http)
-        result = await client.runs.append_message(RUN_ID, text="go on")
-        assert isinstance(result, RunDetail)
+        result = await client.runs.append_message(
+            RUN_ID, text="go on", idempotency_key="k-1"
+        )
+        assert isinstance(result, AppendMessageResponse)
+        _, call_kwargs = mock_http.request.call_args
+        assert call_kwargs["headers"] == {"Idempotency-Key": "k-1"}
+
+    async def test_list_reads_every_page(self):
+        mock_http = AsyncMock()
+        mock_http.request.side_effect = _run_pages()
+        assert len(await _async_client(mock_http).runs.list()) == 3
 
 
 @pytest.mark.asyncio

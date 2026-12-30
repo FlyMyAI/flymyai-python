@@ -20,9 +20,21 @@ class AgentStatus(str, Enum):
 class ExecutionStatus(str, Enum):
     PENDING = "pending"
     RUNNING = "running"
+    #: The run was asked to stop and is finishing its current step.
+    CANCELLING = "cancelling"
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
+
+    @classmethod
+    def _missing_(cls, value: object):
+        # A status this version does not know yet is read as it is.
+        if not isinstance(value, str):
+            return None
+        obj = str.__new__(cls, value)
+        obj._value_ = value
+        obj._name_ = value.upper()
+        return obj
 
 
 class CompilationStatus(str, Enum):
@@ -54,7 +66,9 @@ class Agent(BaseModel):
 
     uuid: str
     name: str
-    user_prompt: str
+    #: Empty in the rows of ``agents.list()``: the server sends the prompt only
+    #: with one agent, read it with ``agents.get()``.
+    user_prompt: str = ""
     available_tools: Any = Field(default_factory=list)
     available_custom_mcp_servers: List[int] = Field(default_factory=list)
     input_schema: Optional[Dict[str, Any]] = None
@@ -112,6 +126,9 @@ class Run(BaseModel):
 
     @property
     def output(self) -> Optional[Dict[str, Any]]:
+        """The structured result. An agent without an ``output_schema`` may answer
+        in words only: then this is empty and the answer is in ``RunDetail.reply``.
+        """
         return self.agent_result
 
     @property
@@ -128,6 +145,33 @@ class RunDetail(Run):
 
     logs: List[ExecutionLog] = Field(default_factory=list)
     user_agent_task_uuid: Optional[str] = None
+    #: The agent's closing message.
+    reply: Optional[str] = None
+
+
+class AppendMessageResponse(BaseModel):
+    """What the server answers when a message was appended to a run."""
+
+    id: ResourceID
+    status: ExecutionStatus = ExecutionStatus.PENDING
+    effort: str = ""
+    model: str = ""
+    run_seq: int = 0
+    error: Optional[str] = None
+    agent_result: Optional[Dict[str, Any]] = None
+    chat_files: List[Dict[str, Any]] = Field(default_factory=list)
+
+    @property
+    def output(self) -> Optional[Dict[str, Any]]:
+        return self.agent_result
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.status in (
+            ExecutionStatus.COMPLETED,
+            ExecutionStatus.FAILED,
+            ExecutionStatus.CANCELLED,
+        )
 
 
 class ConfigurationStep(BaseModel):
