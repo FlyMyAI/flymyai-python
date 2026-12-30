@@ -319,6 +319,18 @@ class TestSyncAgents:
         assert call_kwargs["json"]["user_prompt"] == "new goal"
         assert "goal" not in call_kwargs["json"]
 
+    def test_update_takes_the_names_of_create(self):
+        mock_http = MagicMock()
+        mock_http.request.return_value = _make_response(_agent_payload())
+        client = _sync_client(mock_http)
+        client.agents.update("some-id", tools=[1, 2], mcp_servers=[3], name="New")
+        _, call_kwargs = mock_http.request.call_args
+        assert call_kwargs["json"] == {
+            "available_tools": [1, 2],
+            "available_custom_mcp_servers": [3],
+            "name": "New",
+        }
+
     def test_delete_calls_correct_path(self):
         mock_http = MagicMock()
         mock_http.request.return_value = httpx.Response(
@@ -364,6 +376,28 @@ class TestSyncRuns:
         runs = client.runs.list()
         assert len(runs) == 2
         assert all(isinstance(r, Run) for r in runs)
+
+    def test_list_stops_at_the_limit(self):
+        mock_http = MagicMock()
+        mock_http.request.return_value = _make_response(
+            {"next": "/?cursor=second", "results": [_run_payload(), _run_payload()]}
+        )
+        assert len(_sync_client(mock_http).runs.list(limit=1)) == 1
+        assert mock_http.request.call_count == 1
+
+    @pytest.mark.parametrize("status", ["cancelling", "a_status_of_tomorrow"])
+    def test_a_run_reads_with_any_status(self, status):
+        run = self._client_with_run(status=status).runs.get(RUN_ID)
+        assert run.status == status
+        assert not run.is_terminal
+
+    def test_reply_of_a_run_without_a_structured_result(self):
+        client = self._client_with_run(
+            status="completed", agent_result={}, reply="Tea is warm."
+        )
+        run = client.runs.get(RUN_ID)
+        assert run.output == {}
+        assert run.reply == "Tea is warm."
 
     def test_list_follows_paginated_backend_response(self):
         mock_http = MagicMock()
@@ -705,9 +739,12 @@ class TestAsyncAgents:
         mock_http = AsyncMock()
         mock_http.request.return_value = _make_response(_agent_payload())
         client = _async_client(mock_http)
-        await client.agents.update("some-id", goal="new goal")
+        await client.agents.update("some-id", goal="new goal", tools=[1])
         _, call_kwargs = mock_http.request.call_args
-        assert call_kwargs["json"]["user_prompt"] == "new goal"
+        assert call_kwargs["json"] == {
+            "user_prompt": "new goal",
+            "available_tools": [1],
+        }
 
     async def test_delete(self):
         mock_http = AsyncMock()

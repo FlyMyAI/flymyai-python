@@ -64,6 +64,20 @@ if TYPE_CHECKING:
 
 
 _TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
+# Arguments of ``agents.create`` that the server knows under another name. It
+# ignores a field it does not know, so ``agents.update`` has to translate them.
+_AGENT_FIELDS = {
+    "goal": "user_prompt",
+    "tools": "available_tools",
+    "mcp_servers": "available_custom_mcp_servers",
+}
+
+
+def _agent_update_body(fields: Dict[str, Any]) -> Dict[str, Any]:
+    return {_AGENT_FIELDS.get(name, name): value for name, value in fields.items()}
+
+
 _MAX_CURSOR_PAGES = 100
 _MAX_CURSOR_ROWS = 10_000
 _MAX_CURSOR_PAGE_ROWS = 100
@@ -698,7 +712,9 @@ class Agents:
     ) -> AgentUpdate:
         """Partial update (PATCH).
 
-        Use ``goal=`` to update ``user_prompt``. ``preview=`` sets what the
+        Takes the names of :meth:`create`: ``goal=`` for the prompt, ``tools=`` and
+        ``mcp_servers=`` for the attached ids. The lists replace the current ones.
+        ``preview=`` sets what the
         agent does in one or two sentences (at most 280 characters) and pins
         it, so later freezes keep it; ``preview=""`` hands it back to FlyMyAI,
         which writes it again from the live version.
@@ -713,12 +729,12 @@ class Agents:
         :meth:`Compilations.run_instruction`, then make it live with
         :meth:`Compilations.set_live`.
         """
-        if "goal" in kwargs:
-            kwargs["user_prompt"] = kwargs.pop("goal")
         if mcp_access_mode is not None:
             kwargs["mcp_access_mode"] = _mcp_access_mode_value(mcp_access_mode)
         data = self._c._request(
-            "PATCH", f"/api/v1/agents/tasks/{agent_id}/", json=kwargs
+            "PATCH",
+            f"/api/v1/agents/tasks/{agent_id}/",
+            json=_agent_update_body(kwargs),
         )
         return AgentUpdate(**data)
 
@@ -926,8 +942,11 @@ class Runs:
             variables=variables,
         )
 
-    def list(self) -> List[Run]:
-        """List all executions for the current user (newest first)."""
+    def list(self, *, limit: Optional[int] = None) -> List[Run]:
+        """List the executions of the current user, newest first.
+
+        Reads page after page until the end, or until it has ``limit`` runs.
+        """
         params: Optional[Dict[str, str]] = None
         results: List[Any] = []
         visited: Set[_PaginationKey] = set()
@@ -947,8 +966,8 @@ class Runs:
                 page_count=page_count,
                 resource_name="Agent runs",
             )
-            if params is None:
-                return [Run(**item) for item in results]
+            if params is None or (limit is not None and len(results) >= limit):
+                return [Run(**item) for item in results[:limit]]
 
     def get(self, run_id: ResourceID) -> RunDetail:
         """Get a single execution with logs."""
@@ -2395,12 +2414,12 @@ class AsyncAgents:
     ) -> AgentUpdate:
         """Async variant of :meth:`Agents.update`, ``preview=`` and
         ``new_version`` included."""
-        if "goal" in kwargs:
-            kwargs["user_prompt"] = kwargs.pop("goal")
         if mcp_access_mode is not None:
             kwargs["mcp_access_mode"] = _mcp_access_mode_value(mcp_access_mode)
         data = await self._c._request(
-            "PATCH", f"/api/v1/agents/tasks/{agent_id}/", json=kwargs
+            "PATCH",
+            f"/api/v1/agents/tasks/{agent_id}/",
+            json=_agent_update_body(kwargs),
         )
         return AgentUpdate(**data)
 
@@ -2512,7 +2531,8 @@ class AsyncRuns:
             variables=variables,
         )
 
-    async def list(self) -> List[Run]:
+    async def list(self, *, limit: Optional[int] = None) -> List[Run]:
+        """Async variant of :meth:`Runs.list`."""
         params: Optional[Dict[str, str]] = None
         results: List[Any] = []
         visited: Set[_PaginationKey] = set()
@@ -2532,8 +2552,8 @@ class AsyncRuns:
                 page_count=page_count,
                 resource_name="Agent runs",
             )
-            if params is None:
-                return [Run(**item) for item in results]
+            if params is None or (limit is not None and len(results) >= limit):
+                return [Run(**item) for item in results[:limit]]
 
     async def get(self, run_id: ResourceID) -> RunDetail:
         data = await self._c._request("GET", f"/api/v1/agents/executions/{run_id}/")
