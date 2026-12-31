@@ -206,6 +206,8 @@ class BaseAsyncClient(BaseClient[httpx.AsyncClient]):
             )
             response = SSEInferenceResponseFactory(response).construct()
             return self._async_prediction_task_construct(response, client_info)
+        except FlyMyAIExceptionGroup:
+            raise
         except BaseFlyMyAIException as e:
             raise FlyMyAIAsyncTaskException.from_base_exception(e)
 

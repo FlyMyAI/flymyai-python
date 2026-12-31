@@ -105,7 +105,7 @@ Run any model on the platform with `flymyai.async_run` (async) or `flymyai.run` 
 
 ```python
 import asyncio
-import base64
+import urllib.request
 import flymyai
 
 async def main():
@@ -114,8 +114,9 @@ async def main():
         model="flymyai/nano-banana",
         payload={"prompt": "a cute cat astronaut floating in a neon nebula, studio lighting"},
     )
-    with open("nano_banana.jpg", "wb") as f:
-        f.write(base64.b64decode(response.output_data["image"][0]))
+    # a link to the picture; download what you want to keep
+    picture = response.output_data["image"][0]["url"]
+    urllib.request.urlretrieve(picture, "nano_banana.jpg")
 
 asyncio.run(main())
 ```
@@ -143,7 +144,7 @@ Fire many requests concurrently with `asyncio.gather`:
 
 ```python
 import asyncio
-import base64
+import urllib.request
 import flymyai
 
 PROMPTS = ["a neon city at night", "a serene mountain lake at dawn", "a retro robot barista"]
@@ -158,11 +159,37 @@ async def main():
         for p in PROMPTS
     ])
     for i, r in enumerate(results):
-        with open(f"img_{i}.jpg", "wb") as f:
-            f.write(base64.b64decode(r.output_data["image"][0]))
+        picture = r.output_data["image"][0]["url"]
+        urllib.request.urlretrieve(picture, f"img_{i}.jpg")
 
 asyncio.run(main())
 ```
+
+#### When a call is refused
+
+`run`, `async_run` and `predict` raise `FlyMyAIPredictException`. `response` is the
+server's last answer (`None` when the connection failed), `errors` holds the error of
+every attempt:
+
+```python
+import flymyai
+from flymyai import FlyMyAIPredictException
+
+try:
+    response = flymyai.run(
+        apikey="fly-secret-key",
+        model="flymyai/nano-banana",
+        payload={"prompt": "a paper boat"},
+    )
+    print(response.output_data["image"][0]["url"])
+except FlyMyAIPredictException as error:
+    if error.response is not None:
+        print(error.response.status_code, error.response.content[:200])
+    else:
+        print(error)
+```
+
+A wrong key and an empty balance are both a `403`: the body says which.
 
 ## Advanced agent helpers
 

@@ -33,6 +33,9 @@ def retryable_callback(
                 res = cb()
                 result_container = retries_history, res
                 return
+            except exception_group_cls as e1:
+                exc_container = e1
+                return
             except append_on_exception_cls as e:
                 retries_history.append(e)
                 if e.requires_retry and not should_stop:
@@ -42,9 +45,6 @@ def retryable_callback(
                 else:
                     exc_container = exception_group_cls(retries_history)
                     return
-            except exception_group_cls as e1:
-                exc_container = e1
-                return
             except Exception as e2:
                 exc_container = e2
                 return
@@ -85,6 +85,8 @@ async def aretryable_callback(
             try:
                 res = await cb()
                 return retries_history, res
+            except exception_group_cls:
+                raise
             except append_on_exception_cls as e1:
                 retries_history.append(e1)
                 if e1.requires_retry:

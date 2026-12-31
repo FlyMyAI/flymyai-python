@@ -106,12 +106,20 @@ class FlyMyAIAsyncTaskException(FlyMyAIPredictException): ...
 class FlyMyAIOpenAPIException(BaseFlyMyAIException): ...
 
 
-class FlyMyAIExceptionGroup(Exception):
+class FlyMyAIExceptionGroup(FlyMyAIPredictException):
+    """
+    What ``predict`` and ``run`` raise: ``errors`` holds the error of every attempt.
+    It is a ``FlyMyAIPredictException``, so one ``except`` covers it as well, and
+    ``response`` is the answer to the last attempt.
+    """
+
     def __init__(self, errors: List[Exception], **kwargs):
         self.errors = errors
         exceptions_message = ";".join([str(err) for err in errors])
         self.message = f"FlyMyAI exception history: {exceptions_message}"
-        super().__init__(self.message)
+        last = getattr(errors[-1], "response", None) if errors else None
+        super().__init__(self.message, response=last)
+        self.args = (self.message,)
 
     def __str__(self):
         return self.message
