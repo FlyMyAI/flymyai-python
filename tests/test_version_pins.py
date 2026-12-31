@@ -34,7 +34,10 @@ PINS = {
     "effort": "high",
     "web_search": None,
     "mcp_access_mode": "scoped",
-    "tools": [3, 5],
+    "tools": [
+        {"id": 3, "toolkit": "gmail", "alias": "default"},
+        {"id": 5, "toolkit": "gmail", "alias": "sales"},
+    ],
     "custom_mcp_servers": [9],
     "mcp_resource_sets": [RESOURCE_SET],
     "skills": [{"id": 11, "slug": "report", "version": 2}],
@@ -109,7 +112,10 @@ def check(updated, renamed, pinned, unpinned, legacy):
     assert pinned.pins.effort == "high"
     assert pinned.pins.web_search is None
     assert pinned.pins.mcp_access_mode is McpAccessMode.SCOPED
-    assert pinned.pins.tools == [3, 5]
+    assert [(t.id, t.toolkit, t.alias) for t in pinned.pins.tools] == [
+        (3, "gmail", "default"),
+        (5, "gmail", "sales"),
+    ]
     assert pinned.pins.custom_mcp_servers == [9]
     assert pinned.pins.mcp_resource_sets == [RESOURCE_SET]
     assert [(s.id, s.slug, s.version) for s in pinned.pins.skills] == [
@@ -179,6 +185,19 @@ def test_pins_keep_what_a_newer_server_adds_and_default_what_it_omits():
         **compilation_row(pins={"skills": [{"id": 1, "slug": "s", "version": None}]})
     ).pins.skills[0]
     assert skill.version is None
+
+
+def test_a_version_of_an_agent_without_its_own_model_reads():
+    pins = Compilation(**compilation_row(pins={**PINS, "llm_model": None})).pins
+    assert pins.llm_model is None
+
+
+def test_the_oldest_pins_recorded_only_the_ids_of_the_tools():
+    pins = Compilation(**compilation_row(pins={**PINS, "tools": [3, 5]})).pins
+    assert [(t.id, t.toolkit, t.alias) for t in pins.tools] == [
+        (3, None, None),
+        (5, None, None),
+    ]
 
 
 def saved_page(**row_extra):

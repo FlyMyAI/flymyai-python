@@ -6,7 +6,7 @@ _BASE_PATH = pathlib.Path(__file__).parent
 
 setup(
     name="flymyai",
-    version="1.2.0rc31",
+    version="1.2.0rc32",
     packages=[
         "core",
         "utils",

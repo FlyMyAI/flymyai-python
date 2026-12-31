@@ -67,6 +67,9 @@ def retryable_callback(
                 res = cb()
                 result_container = retries_history, res
                 return
+            except exception_group_cls as e1:
+                exc_container = e1
+                return
             except append_on_exception_cls as e:
                 retries_history.append(e)
                 wait = None
@@ -79,9 +82,6 @@ def retryable_callback(
                 time.sleep(delay)
                 r += 1
                 continue
-            except exception_group_cls as e1:
-                exc_container = e1
-                return
             except Exception as e2:
                 exc_container = e2
                 return
@@ -123,6 +123,8 @@ async def aretryable_callback(
             try:
                 res = await cb()
                 return retries_history, res
+            except exception_group_cls:
+                raise
             except append_on_exception_cls as e1:
                 retries_history.append(e1)
                 wait = None

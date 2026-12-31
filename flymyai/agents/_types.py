@@ -6,7 +6,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Union, cast
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 ResourceID = Union[str, int]
 RuntimeConnections = Mapping[str, Union[str, Sequence[str]]]
@@ -29,9 +29,21 @@ class McpAccessMode(str, Enum):
 class ExecutionStatus(str, Enum):
     PENDING = "pending"
     RUNNING = "running"
+    #: The run was asked to stop and is finishing its current step.
+    CANCELLING = "cancelling"
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
+
+    @classmethod
+    def _missing_(cls, value: object):
+        # A status this version does not know yet is read as it is.
+        if not isinstance(value, str):
+            return None
+        obj = str.__new__(cls, value)
+        obj._value_ = value
+        obj._name_ = value.upper()
+        return obj
 
 
 class CompilationStatus(str, Enum):
@@ -234,6 +246,9 @@ class RunDetail(Run):
 
     logs: List[ExecutionLog] = Field(default_factory=list)
     user_agent_task_uuid: Optional[str] = None
+    #: The agent's closing message. An agent without an ``output_schema`` may answer
+    #: in words only: then ``output`` is empty and the answer is here.
+    reply: Optional[str] = None
     # Only in the answer that started an owner run (run_instruction, run_live,
     # agents.run): the page of the agent's project in the web app, where its owner
     # watches the run. None on later reads (runs.get, runs.wait) and on deployment
@@ -507,20 +522,37 @@ class PinnedSkill(BaseModel):
     version: Optional[int] = None
 
 
+class PinnedTool(BaseModel):
+    """A connection (:class:`Tool`) a version runs with."""
+
+    model_config = ConfigDict(extra="allow")
+
+    id: int
+    #: The toolkit and the alias of the connection; None in the oldest versions,
+    #: which recorded only its id.
+    toolkit: Optional[str] = None
+    alias: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _from_bare_id(cls, value: Any) -> Any:
+        return {"id": value} if isinstance(value, int) else value
+
+
 class VersionPins(BaseModel):
     """What a frozen version runs with besides its instruction, recorded when the
     version is made. Its runs read these, never the agent's later settings."""
 
     model_config = ConfigDict(extra="allow")
 
-    #: The model its runs use; an agent without one pinned the top model of that day.
-    llm_model: str = ""
+    #: The model its runs use; None is the platform's default model.
+    llm_model: Optional[str] = None
     effort: str = ""
     #: The web search engine; None is auto, ``"off"`` leaves web search out.
     web_search: Optional[str] = None
     mcp_access_mode: McpAccessMode = McpAccessMode.LEGACY
-    #: Ids of the attached connections (:class:`Tool`).
-    tools: List[int] = Field(default_factory=list)
+    #: The attached connections.
+    tools: List[PinnedTool] = Field(default_factory=list)
     #: Ids of the attached custom MCP servers.
     custom_mcp_servers: List[int] = Field(default_factory=list)
     #: Public ids of the MCP resource sets granted to the agent directly.
